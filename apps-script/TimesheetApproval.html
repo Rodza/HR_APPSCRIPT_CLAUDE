@@ -130,6 +130,9 @@
                     <button class="btn btn-success btn-sm" onclick="bulkApprove()" id="bulkApproveBtn" style="display:none;">
                         <i class="fas fa-check-double"></i> Approve Selected (<span id="selectedCount">0</span>)
                     </button>
+                    <button class="btn btn-outline-danger btn-sm" onclick="bulkDelete()" id="bulkDeleteBtn" style="display:none;">
+                        <i class="fas fa-trash-alt"></i> Delete Selected (<span id="deleteSelectedCount">0</span>)
+                    </button>
                     <button class="btn btn-outline-secondary btn-sm" onclick="selectAll()" id="selectAllBtn">
                         <i class="fas fa-check-square"></i> Select All
                     </button>
@@ -347,7 +350,7 @@
                 return `
                     <tr data-id="${ts.ID}">
                         <td>
-                            ${isPending ? `
+                            ${(isPending || ts.STATUS === 'Rejected') ? `
                                 <input type="checkbox" class="row-checkbox" data-id="${ts.ID}" onchange="updateBulkSelection()">
                             ` : ''}
                         </td>
@@ -404,7 +407,14 @@
                                 <button class="btn btn-sm btn-danger" onclick="rejectTimesheet('${ts.ID}')" title="Reject">
                                     <i class="fas fa-times"></i>
                                 </button>
-                            ` : '-'}
+                                <button class="btn btn-sm btn-outline-danger" onclick="deleteTimesheet('${ts.ID}')" title="Delete">
+                                    <i class="fas fa-trash-alt"></i>
+                                </button>
+                            ` : (ts.STATUS === 'Rejected' ? `
+                                <button class="btn btn-sm btn-outline-danger" onclick="deleteTimesheet('${ts.ID}')" title="Delete">
+                                    <i class="fas fa-trash-alt"></i>
+                                </button>
+                            ` : '-')}
                         </td>
                     </tr>
                 `;
@@ -670,6 +680,78 @@
                 .rejectTimesheet(timesheetId, reason);
         }
 
+        function deleteTimesheet(timesheetId) {
+            const timesheet = allTimesheets.find(ts => ts.ID === timesheetId);
+            const empName = timesheet ? timesheet['EMPLOYEE NAME'] : 'this timesheet';
+
+            if (!confirm('Delete timesheet for ' + empName + '? This will also remove the associated raw clock data. This action cannot be undone.')) {
+                return;
+            }
+
+            showLoading();
+
+            google.script.run
+                .withSuccessHandler(function(result) {
+                    hideLoading();
+                    if (!result) {
+                        showError('Authorization required or server returned no response. Please try again.');
+                        return;
+                    }
+                    if (result.success) {
+                        showSuccess('Timesheet deleted for ' + result.data.employeeName + ' (' + result.data.rawRecordsDeleted + ' raw records removed)');
+                        loadTimesheets();
+                    } else {
+                        showError(result.error);
+                    }
+                })
+                .withFailureHandler(function(error) {
+                    hideLoading();
+                    showError('Error: ' + error.message);
+                })
+                .deletePendingTimesheet(timesheetId);
+        }
+
+        function bulkDelete() {
+            const checkboxes = document.querySelectorAll('.row-checkbox:checked');
+            const ids = Array.from(checkboxes).map(cb => cb.getAttribute('data-id'));
+
+            if (ids.length === 0) {
+                showWarning('No timesheets selected');
+                return;
+            }
+
+            if (!confirm('Delete ' + ids.length + ' timesheet(s)? This will also remove associated raw clock data. This action cannot be undone.')) {
+                return;
+            }
+
+            showLoading();
+
+            google.script.run
+                .withSuccessHandler(function(result) {
+                    hideLoading();
+                    if (!result) {
+                        showError('Authorization required or server returned no response. Please try again.');
+                        return;
+                    }
+                    if (result.success) {
+                        var data = result.data;
+                        if (data.failed === 0) {
+                            showSuccess('Successfully deleted ' + data.deleted + ' timesheet(s)');
+                        } else {
+                            showWarning('Deleted ' + data.deleted + ', failed ' + data.failed);
+                        }
+                        loadTimesheets();
+                    } else {
+                        showError(result.error);
+                    }
+                })
+                .withFailureHandler(function(error) {
+                    hideLoading();
+                    showError('Error: ' + error.message);
+                })
+                .bulkDeletePendingTimesheets(ids);
+        }
+
         // Track which rows have been modified
         var modifiedRows = {};
 
@@ -893,7 +975,9 @@
             const count = checkboxes.length;
 
             document.getElementById('selectedCount').textContent = count;
+            document.getElementById('deleteSelectedCount').textContent = count;
             document.getElementById('bulkApproveBtn').style.display = count > 0 ? 'inline-block' : 'none';
+            document.getElementById('bulkDeleteBtn').style.display = count > 0 ? 'inline-block' : 'none';
             document.getElementById('deselectAllBtn').style.display = count > 0 ? 'inline-block' : 'none';
 
             // Update select all checkbox state

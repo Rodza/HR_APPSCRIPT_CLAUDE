@@ -1146,6 +1146,168 @@ function rejectTimesheet(id, reason) {
   }
 }
 
+// ==================== DELETE PENDING TIMESHEET ====================
+
+/**
+ * Delete a pending timesheet that has not been approved yet.
+ * Also removes the associated raw clock data records for that employee/import.
+ * Only timesheets with status "Pending" or "Rejected" can be deleted.
+ *
+ * @param {string} id - Pending timesheet ID
+ * @returns {Object} Result with success flag
+ */
+function deletePendingTimesheet(id) {
+  try {
+    Logger.log('\n========== DELETE PENDING TIMESHEET ==========');
+    Logger.log('ID: ' + id);
+
+    var sheets = getSheets();
+    var pendingSheet = sheets.pending;
+
+    if (!pendingSheet) {
+      throw new Error('PendingTimesheets sheet not found');
+    }
+
+    var sheetData = pendingSheet.getDataRange().getValues();
+    var headers = sheetData[0];
+
+    var idCol = findColumnIndex(headers, 'ID');
+    var statusCol = findColumnIndex(headers, 'STATUS');
+    var empNameCol = findColumnIndex(headers, 'EMPLOYEE NAME');
+    var importIdCol = findColumnIndex(headers, 'RAW_DATA_IMPORT_ID');
+    var empIdCol = findColumnIndex(headers, 'EMPLOYEE_ID');
+    var isLockedCol = findColumnIndex(headers, 'IS_LOCKED');
+
+    // Find the record
+    var rowIndex = -1;
+    var timesheetData = null;
+    for (var i = 1; i < sheetData.length; i++) {
+      if (sheetData[i][idCol] === id) {
+        rowIndex = i + 1; // 1-based for sheet operations
+        timesheetData = sheetData[i];
+        break;
+      }
+    }
+
+    if (rowIndex === -1) {
+      throw new Error('Pending timesheet not found: ' + id);
+    }
+
+    var status = timesheetData[statusCol];
+    var isLocked = timesheetData[isLockedCol];
+
+    // Only allow deletion of Pending or Rejected timesheets
+    if (status === 'Approved') {
+      throw new Error('Cannot delete an approved timesheet. It has already been processed into a payslip.');
+    }
+
+    if (isLocked === true || isLocked === 'TRUE') {
+      throw new Error('Cannot delete a locked timesheet.');
+    }
+
+    var employeeName = timesheetData[empNameCol];
+    var rawImportId = timesheetData[importIdCol];
+    var employeeId = timesheetData[empIdCol];
+
+    // Delete associated RAW_CLOCK_DATA records for this employee+import
+    var rawDeleteCount = 0;
+    if (rawImportId && employeeId) {
+      var rawDataSheet = sheets.rawClockData;
+      if (rawDataSheet) {
+        var rawData = rawDataSheet.getDataRange().getValues();
+        var rawHeaders = rawData[0];
+        var rawImportIdCol = findColumnIndex(rawHeaders, 'IMPORT_ID');
+        var rawEmpIdCol = findColumnIndex(rawHeaders, 'EMPLOYEE_ID');
+
+        // Collect rows to delete (in reverse order to preserve indices)
+        var rowsToDelete = [];
+        for (var j = 1; j < rawData.length; j++) {
+          if (rawData[j][rawImportIdCol] === rawImportId &&
+              rawData[j][rawEmpIdCol] === employeeId) {
+            rowsToDelete.push(j + 1); // 1-based
+          }
+        }
+
+        // Delete in reverse order so row indices remain valid
+        for (var k = rowsToDelete.length - 1; k >= 0; k--) {
+          rawDataSheet.deleteRow(rowsToDelete[k]);
+          rawDeleteCount++;
+        }
+
+        if (rawDeleteCount > 0) {
+          Logger.log('Deleted ' + rawDeleteCount + ' raw clock records for employee ' + employeeName);
+        }
+      }
+    }
+
+    // Delete the pending timesheet row
+    pendingSheet.deleteRow(rowIndex);
+    SpreadsheetApp.flush();
+
+    Logger.log('Deleted pending timesheet for ' + employeeName);
+    Logger.log('========== DELETE PENDING TIMESHEET COMPLETE ==========\n');
+
+    return {
+      success: true,
+      data: {
+        deletedTimesheet: id,
+        employeeName: employeeName,
+        rawRecordsDeleted: rawDeleteCount
+      }
+    };
+
+  } catch (error) {
+    Logger.log('ERROR in deletePendingTimesheet: ' + error.message);
+    if (error.stack) Logger.log('Stack: ' + error.stack);
+    Logger.log('========== DELETE PENDING TIMESHEET FAILED ==========\n');
+    return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Bulk delete multiple pending timesheets.
+ * Only deletes timesheets with status "Pending" or "Rejected".
+ *
+ * @param {Array<string>} ids - Array of timesheet IDs to delete
+ * @returns {Object} Result with counts of deleted/failed
+ */
+function bulkDeletePendingTimesheets(ids) {
+  try {
+    Logger.log('\n========== BULK DELETE PENDING TIMESHEETS ==========');
+    Logger.log('IDs to delete: ' + ids.length);
+
+    var deleted = 0;
+    var failed = 0;
+    var errors = [];
+
+    for (var i = 0; i < ids.length; i++) {
+      var result = deletePendingTimesheet(ids[i]);
+      if (result.success) {
+        deleted++;
+      } else {
+        failed++;
+        errors.push(ids[i] + ': ' + result.error);
+      }
+    }
+
+    Logger.log('Deleted: ' + deleted + ', Failed: ' + failed);
+    Logger.log('========== BULK DELETE COMPLETE ==========\n');
+
+    return {
+      success: true,
+      data: {
+        deleted: deleted,
+        failed: failed,
+        errors: errors
+      }
+    };
+
+  } catch (error) {
+    Logger.log('ERROR in bulkDeletePendingTimesheets: ' + error.message);
+    return { success: false, error: error.message };
+  }
+}
+
 // ==================== LIST PENDING TIMESHEETS ====================
 
 /**
