@@ -1835,6 +1835,114 @@ function retryWithBackoff(fn, maxRetries, initialDelay) {
 }
 
 /**
+ * Parse a punch time string into a Date object.
+ * Handles multiple display formats from Google Sheets:
+ *   - "YYYY-MM-DD HH:MM:SS"
+ *   - "DD/MM/YYYY HH:MM:SS"
+ *   - "MM/DD/YYYY HH:MM:SS"
+ *   - "M/D/YYYY H:MM:SS" (no leading zeros)
+ *   - "YYYY-MM-DD HH:MM:SS AM/PM"
+ *   - "DD/MM/YYYY HH:MM:SS AM/PM"
+ *
+ * @param {string} str - The punch time string to parse
+ * @param {number} [rowNum] - Row number for logging
+ * @returns {Date|null} Parsed Date object or null if parsing fails
+ */
+function parsePunchTimeString(str, rowNum) {
+  if (!str || typeof str !== 'string') return null;
+  str = str.trim();
+  if (!str) return null;
+
+  try {
+    // Split into date and time parts
+    var parts = str.split(/\s+/);
+    if (parts.length < 2) {
+      Logger.log('Row ' + (rowNum || '?') + ': Punch time has no space separator: ' + str);
+      return null;
+    }
+
+    var datePart = parts[0];
+    var timePart = parts[1];
+    var ampm = parts.length >= 3 ? parts[2].toUpperCase() : '';
+
+    var year, month, day;
+
+    if (datePart.indexOf('-') >= 0) {
+      // YYYY-MM-DD format
+      var dParts = datePart.split('-');
+      if (parseInt(dParts[0]) > 31) {
+        year = parseInt(dParts[0]);
+        month = parseInt(dParts[1]) - 1;
+        day = parseInt(dParts[2]);
+      } else {
+        // DD-MM-YYYY
+        day = parseInt(dParts[0]);
+        month = parseInt(dParts[1]) - 1;
+        year = parseInt(dParts[2]);
+      }
+    } else if (datePart.indexOf('/') >= 0) {
+      var dParts = datePart.split('/');
+      var first = parseInt(dParts[0]);
+      var second = parseInt(dParts[1]);
+      var third = parseInt(dParts[2]);
+
+      if (first > 31) {
+        // YYYY/MM/DD
+        year = first;
+        month = second - 1;
+        day = third;
+      } else if (third > 31 || third > 99) {
+        // Could be DD/MM/YYYY or MM/DD/YYYY
+        // Use DD/MM/YYYY since the system is in South Africa
+        day = first;
+        month = second - 1;
+        year = third;
+      } else {
+        // Ambiguous short year - assume DD/MM/YY
+        day = first;
+        month = second - 1;
+        year = third < 100 ? 2000 + third : third;
+      }
+    } else {
+      Logger.log('Row ' + (rowNum || '?') + ': Unrecognized date format: ' + datePart);
+      return null;
+    }
+
+    // Parse time
+    var tParts = timePart.split(':');
+    var hours = parseInt(tParts[0]);
+    var minutes = parseInt(tParts[1] || 0);
+    var seconds = parseInt(tParts[2] || 0);
+
+    // Handle AM/PM
+    if (ampm === 'PM' && hours < 12) {
+      hours += 12;
+    } else if (ampm === 'AM' && hours === 12) {
+      hours = 0;
+    }
+
+    // Validate components
+    if (isNaN(year) || isNaN(month) || isNaN(day) || isNaN(hours) || isNaN(minutes)) {
+      Logger.log('Row ' + (rowNum || '?') + ': Invalid date/time components from: ' + str);
+      return null;
+    }
+
+    var result = new Date(year, month, day, hours, minutes, seconds);
+
+    if (isNaN(result.getTime())) {
+      Logger.log('Row ' + (rowNum || '?') + ': Resulting Date is invalid from: ' + str);
+      return null;
+    }
+
+    return result;
+
+  } catch (e) {
+    Logger.log('Row ' + (rowNum || '?') + ': Error parsing punch time string "' + str + '": ' + e.message);
+    return null;
+  }
+}
+
+/**
  * Parse clock data from Excel file - VERSION 2 (Cache-busting rename)
  *
  * @param {Blob} fileBlob - Excel file blob
@@ -1842,7 +1950,7 @@ function retryWithBackoff(fn, maxRetries, initialDelay) {
  */
 function parseClockDataExcel_v2(fileBlob) {
   try {
-    Logger.log('🔴 CODE VERSION: 2025-11-19-v6 WITH 10-HOUR CORRECTION (CACHE BUSTED) 🔴');
+    Logger.log('🔴 CODE VERSION: 2026-03-13-v7 DISPLAY VALUE PARSING (NO TIMEZONE CORRECTION) 🔴');
     Logger.log('📖 Parsing clock data Excel file...');
     Logger.log('📄 File name: ' + fileBlob.getName());
     Logger.log('📦 File type: ' + fileBlob.getContentType());
@@ -1981,134 +2089,52 @@ function parseClockDataExcel_v2(fileBlob) {
       // Skip empty rows (check Person ID column)
       if (!row[colMap.personId] || String(row[colMap.personId]).trim() === '') continue;
 
-      // Parse Punch Time - CRITICAL: Use local components to preserve Excel time
-      // Google Sheets stores Excel datetimes as Date objects
-      // We extract local (not UTC) components to preserve the exact time shown in Excel
+      // Parse Punch Time - CRITICAL: Always use display values (strings) from the
+      // converted spreadsheet. Date objects from getValues() have unreliable timezone
+      // offsets that vary between environments and cause incorrect times/dates.
+      // Display values show the exact time as rendered in the sheet, which matches
+      // the original Excel source data.
       const punchTimeValue = row[colMap.punchTime];
+      const punchTimeDisplay = displayData[i][colMap.punchTime];
 
-      if (!punchTimeValue) {
-        Logger.log('⚠️ Row ' + (i + 1) + ': Empty punch time, skipping');
+      if ((!punchTimeValue && !punchTimeDisplay) ||
+          (typeof punchTimeDisplay === 'string' && !punchTimeDisplay.trim())) {
+        Logger.log('Row ' + (i + 1) + ': Empty punch time, skipping');
         continue;
       }
 
       let punchDateTime;
 
       try {
-        if (punchTimeValue instanceof Date && !isNaN(punchTimeValue.getTime())) {
-          // DEBUG: Detailed logging for first 5 records
-          if (i < dataStartRow + 5) {
-            Logger.log('\n========== ROW ' + (i + 1) + ' PUNCH TIME DEBUG ==========');
-            Logger.log('📥 RAW VALUE FROM GOOGLE SHEETS:');
-            Logger.log('   Type: ' + typeof punchTimeValue);
-            Logger.log('   Is Date: ' + (punchTimeValue instanceof Date));
-            Logger.log('   Display value: ' + displayData[i][colMap.punchTime]);
-            Logger.log('   .toString(): ' + punchTimeValue.toString());
-            Logger.log('   .toISOString(): ' + punchTimeValue.toISOString());
-            Logger.log('   .toUTCString(): ' + punchTimeValue.toUTCString());
-            Logger.log('   .toLocaleString(): ' + punchTimeValue.toLocaleString());
-            Logger.log('   .getTime(): ' + punchTimeValue.getTime());
+        // Use the display string as the authoritative source for punch time.
+        // This avoids all timezone correction issues with Date objects.
+        var punchTimeStr = punchTimeDisplay ? String(punchTimeDisplay).trim() : '';
 
-            Logger.log('\n🔍 LOCAL COMPONENTS (what we use):');
-            Logger.log('   getFullYear(): ' + punchTimeValue.getFullYear());
-            Logger.log('   getMonth(): ' + punchTimeValue.getMonth() + ' (0-indexed, so +1 = ' + (punchTimeValue.getMonth() + 1) + ')');
-            Logger.log('   getDate(): ' + punchTimeValue.getDate());
-            Logger.log('   getHours(): ' + punchTimeValue.getHours());
-            Logger.log('   getMinutes(): ' + punchTimeValue.getMinutes());
-            Logger.log('   getSeconds(): ' + punchTimeValue.getSeconds());
-            Logger.log('   => Extracted time: ' + punchTimeValue.getHours() + ':' +
-                      punchTimeValue.getMinutes() + ':' + punchTimeValue.getSeconds());
-
-            Logger.log('\n🌍 UTC COMPONENTS (for comparison):');
-            Logger.log('   getUTCFullYear(): ' + punchTimeValue.getUTCFullYear());
-            Logger.log('   getUTCMonth(): ' + punchTimeValue.getUTCMonth() + ' (0-indexed, so +1 = ' + (punchTimeValue.getUTCMonth() + 1) + ')');
-            Logger.log('   getUTCDate(): ' + punchTimeValue.getUTCDate());
-            Logger.log('   getUTCHours(): ' + punchTimeValue.getUTCHours());
-            Logger.log('   getUTCMinutes(): ' + punchTimeValue.getUTCMinutes());
-            Logger.log('   getUTCSeconds(): ' + punchTimeValue.getUTCSeconds());
-            Logger.log('   => UTC time: ' + punchTimeValue.getUTCHours() + ':' +
-                      punchTimeValue.getUTCMinutes() + ':' + punchTimeValue.getUTCSeconds());
+        // DEBUG: Log for first 5 records
+        if (i < dataStartRow + 5) {
+          Logger.log('\n========== ROW ' + (i + 1) + ' PUNCH TIME DEBUG ==========');
+          Logger.log('   Display value (authoritative): ' + punchTimeStr);
+          if (punchTimeValue instanceof Date) {
+            Logger.log('   Date object (NOT used): ' + punchTimeValue.toString());
           }
+          Logger.log('========================================\n');
+        }
 
-          // CRITICAL FIX: Google Sheets Excel conversion applies incorrect timezone
-          // The diagnostic showed: getHours() = 23 but should be 13 (10-hour offset)
-          // We need to subtract 10 hours to get the correct South Africa time
+        if (punchTimeStr) {
+          // Parse the display string directly - no timezone correction needed
+          punchDateTime = parsePunchTimeString(punchTimeStr, i + 1);
+        }
 
-          const TIMEZONE_CORRECTION_HOURS = 10; // Adjust if needed based on your timezone
+        // Fallback: if display string parsing failed but we have a Date object,
+        // use display value from the Date object's toLocaleString as last resort
+        if (!punchDateTime && punchTimeValue instanceof Date && !isNaN(punchTimeValue.getTime())) {
+          Logger.log('Row ' + (i + 1) + ': Display string parse failed, falling back to Date object toLocaleString');
+          var fallbackStr = Utilities.formatDate(punchTimeValue, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+          punchDateTime = parsePunchTimeString(fallbackStr, i + 1);
+        }
 
-          // Create Date with current (wrong) time
-          let tempDateTime = new Date(
-            punchTimeValue.getFullYear(),
-            punchTimeValue.getMonth(),
-            punchTimeValue.getDate(),
-            punchTimeValue.getHours(),
-            punchTimeValue.getMinutes(),
-            punchTimeValue.getSeconds()
-          );
-
-          // Subtract 10 hours to get correct time
-          punchDateTime = new Date(tempDateTime.getTime() - (TIMEZONE_CORRECTION_HOURS * 60 * 60 * 1000));
-
-          // DEBUG: Log correction
-          if (i < dataStartRow + 5) {
-            Logger.log('\n🔧 TIMEZONE CORRECTION APPLIED:');
-            Logger.log('   Before correction: ' + tempDateTime.getHours() + ':' + tempDateTime.getMinutes() + ':' + tempDateTime.getSeconds());
-            Logger.log('   After correction:  ' + punchDateTime.getHours() + ':' + punchDateTime.getMinutes() + ':' + punchDateTime.getSeconds());
-            Logger.log('   Corrected -' + TIMEZONE_CORRECTION_HOURS + ' hours');
-          }
-
-          // DEBUG: Log created date
-          if (i < dataStartRow + 5) {
-            Logger.log('\n✅ CREATED DATE OBJECT:');
-            Logger.log('   .toString(): ' + punchDateTime.toString());
-            Logger.log('   .toISOString(): ' + punchDateTime.toISOString());
-            Logger.log('   .toLocaleString(): ' + punchDateTime.toLocaleString());
-            Logger.log('   Time components: ' + punchDateTime.getHours() + ':' +
-                      punchDateTime.getMinutes() + ':' + punchDateTime.getSeconds());
-            Logger.log('========================================\n');
-          }
-        } else if (typeof punchTimeValue === 'string' && punchTimeValue.trim()) {
-          // Fallback for string values: parse manually
-          const punchTimeStr = punchTimeValue.trim();
-          const parts = punchTimeStr.split(' ');
-
-          if (parts.length >= 2) {
-            const datePart = parts[0];
-            const timePart = parts[1];
-
-            let year, month, day;
-            if (datePart.indexOf('-') >= 0) {
-              const dateParts = datePart.split('-');
-              year = parseInt(dateParts[0]);
-              month = parseInt(dateParts[1]) - 1;
-              day = parseInt(dateParts[2]);
-            } else if (datePart.indexOf('/') >= 0) {
-              const dateParts = datePart.split('/');
-              if (parseInt(dateParts[0]) > 31) {
-                year = parseInt(dateParts[0]);
-                month = parseInt(dateParts[1]) - 1;
-                day = parseInt(dateParts[2]);
-              } else {
-                day = parseInt(dateParts[0]);
-                month = parseInt(dateParts[1]) - 1;
-                year = parseInt(dateParts[2]);
-              }
-            } else {
-              Logger.log('⚠️ Row ' + (i + 1) + ': Unrecognized date format: ' + datePart);
-              continue;
-            }
-
-            const timeParts = timePart.split(':');
-            const hours = parseInt(timeParts[0]);
-            const minutes = parseInt(timeParts[1]);
-            const seconds = parseInt(timeParts[2] || 0);
-
-            punchDateTime = new Date(year, month, day, hours, minutes, seconds);
-          } else {
-            Logger.log('⚠️ Row ' + (i + 1) + ': Invalid punch time format: ' + punchTimeStr);
-            continue;
-          }
-        } else {
-          Logger.log('⚠️ Row ' + (i + 1) + ': Invalid punch time value, skipping');
+        if (!punchDateTime) {
+          Logger.log('Row ' + (i + 1) + ': Could not parse punch time from display or Date object, skipping');
           continue;
         }
 
