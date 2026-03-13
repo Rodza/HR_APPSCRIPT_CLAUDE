@@ -119,6 +119,7 @@
                         <strong>Timesheets Created:</strong> <span id="timesheetsCreated">0</span>
                     </p>
                 </div>
+                <div id="importWarnings" style="display: none;"></div>
 
                 <div class="d-flex gap-2">
                     <button class="btn btn-primary" onclick="openApproval()">
@@ -217,12 +218,122 @@
         </div>
     </div>
 
+    <!-- Overlapping Records Modal -->
+    <div class="modal fade" id="overlappingModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header bg-warning text-dark">
+                    <h5 class="modal-title"><i class="fas fa-copy"></i> Overlapping Records Detected</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-warning">
+                        <strong>Warning:</strong> Some of the data in this file has already been imported.
+                        The following employee/day combinations already exist from a previous import.
+                    </div>
+
+                    <p class="mb-2">
+                        <strong>Affected employees:</strong> <span id="overlapEmpCount"></span> |
+                        <strong>Overlapping days:</strong> <span id="overlapDayCount"></span>
+                    </p>
+
+                    <div class="unmatched-table">
+                        <table class="table table-sm table-striped">
+                            <thead>
+                                <tr>
+                                    <th>Clock Ref</th>
+                                    <th>Employee Name</th>
+                                    <th>Overlapping Dates</th>
+                                </tr>
+                            </thead>
+                            <tbody id="overlapTableBody"></tbody>
+                        </table>
+                    </div>
+
+                    <div class="mt-3">
+                        <p class="mb-2"><strong>Options:</strong></p>
+                        <ul>
+                            <li><strong>Cancel:</strong> Do not import - check the data pulled from the clock-in system</li>
+                            <li><strong>Continue Anyway:</strong> Import all records (may result in duplicate data that will need manual cleanup)</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
+                        <i class="fas fa-times"></i> Cancel Import
+                    </button>
+                    <button type="button" class="btn btn-warning" onclick="overrideAndImport()">
+                        <i class="fas fa-exclamation-triangle"></i> Continue Anyway
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- Missing Workdays Modal -->
+    <div class="modal fade" id="missingDaysModal" tabindex="-1">
+        <div class="modal-dialog modal-lg">
+            <div class="modal-content">
+                <div class="modal-header bg-danger text-white">
+                    <h5 class="modal-title"><i class="fas fa-calendar-times"></i> Missing Workdays Detected</h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+                </div>
+                <div class="modal-body">
+                    <div class="alert alert-danger">
+                        <strong>Warning:</strong> The imported file does not contain data for all expected workdays this week.
+                        This may indicate that not enough data was pulled from the clock-in system.
+                    </div>
+
+                    <div class="mb-3">
+                        <p><strong>Week Coverage:</strong> <span id="missingCoverage" class="badge bg-danger fs-6"></span></p>
+                        <p><strong>Missing Days:</strong></p>
+                        <div id="missingDaysList" class="d-flex flex-wrap gap-2 mb-3"></div>
+                        <p><strong>Present Days:</strong></p>
+                        <div id="presentDaysList" class="d-flex flex-wrap gap-2 mb-3"></div>
+                    </div>
+
+                    <div id="empMissingSection" style="display:none;">
+                        <p><strong>Employees with missing days:</strong> <span id="empMissingCount"></span></p>
+                        <div class="unmatched-table">
+                            <table class="table table-sm table-striped">
+                                <thead>
+                                    <tr>
+                                        <th>Employee Name</th>
+                                        <th>Days Present</th>
+                                        <th>Missing Days</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="empMissingTableBody"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="mt-3">
+                        <p class="mb-2"><strong>Options:</strong></p>
+                        <ul>
+                            <li><strong>Cancel:</strong> Go back and pull the complete data from the clock-in system</li>
+                            <li><strong>Continue Anyway:</strong> Import the available data (missing days will have no timesheet records)</li>
+                        </ul>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">
+                        <i class="fas fa-times"></i> Cancel Import
+                    </button>
+                    <button type="button" class="btn btn-danger" onclick="overrideAndImport()">
+                        <i class="fas fa-exclamation-triangle"></i> Continue Anyway
+                    </button>
+                </div>
+            </div>
+        </div>
+    </div>
+
     <script>
         // Drag and drop handlers
         const uploadArea = document.getElementById('uploadArea');
         var currentFile = null;
         var currentFilename = '';
-        var unmatchedModal, duplicateModal;
+        var unmatchedModal, duplicateModal, overlappingModal, missingDaysModal;
 
         uploadArea.addEventListener('dragover', function(e) {
             e.preventDefault();
@@ -335,6 +446,10 @@
                     showUnmatchedWarning(result.data);
                 } else if (result.error === 'DUPLICATE_IMPORT') {
                     showDuplicateWarning(result.data);
+                } else if (result.error === 'OVERLAPPING_RECORDS') {
+                    showOverlappingWarning(result.data);
+                } else if (result.error === 'MISSING_WORKDAYS') {
+                    showMissingDaysWarning(result.data);
                 } else {
                     showError('Import failed: ' + result.error);
                     resetImport();
@@ -365,6 +480,15 @@
             document.getElementById('totalRecords').textContent = data.totalRecords;
             document.getElementById('matchedCount').textContent = data.matchedEmployees;
             document.getElementById('timesheetsCreated').textContent = data.timesheetsCreated;
+
+            // Show any override warnings
+            var warningsContainer = document.getElementById('importWarnings');
+            if (data.importWarnings && data.importWarnings.length > 0 && warningsContainer) {
+                warningsContainer.innerHTML = data.importWarnings.map(function(w) {
+                    return '<div class="alert alert-warning py-1 px-2 mb-1"><small><i class="fas fa-exclamation-triangle"></i> ' + w + '</small></div>';
+                }).join('');
+                warningsContainer.style.display = 'block';
+            }
 
             document.getElementById('importResults').style.display = 'block';
             uploadArea.style.display = 'none';
@@ -402,9 +526,67 @@
             duplicateModal.show();
         }
 
+        function showOverlappingWarning(data) {
+            document.getElementById('overlapEmpCount').textContent = data.totalAffectedEmployees;
+            document.getElementById('overlapDayCount').textContent = data.totalOverlappingDays;
+
+            var tbody = document.getElementById('overlapTableBody');
+            tbody.innerHTML = data.summary.map(function(item) {
+                return '<tr>' +
+                    '<td><strong>' + item.clockRef + '</strong></td>' +
+                    '<td>' + item.employeeName + '</td>' +
+                    '<td>' + item.dates.join(', ') + '</td>' +
+                '</tr>';
+            }).join('');
+
+            if (!overlappingModal) {
+                overlappingModal = new bootstrap.Modal(document.getElementById('overlappingModal'));
+            }
+            overlappingModal.show();
+        }
+
+        function showMissingDaysWarning(data) {
+            document.getElementById('missingCoverage').textContent = data.coveragePct + '% (' + data.presentDays.length + '/' + data.expectedDays.length + ' days)';
+
+            var dayNames = { 0: 'Sun', 1: 'Mon', 2: 'Tue', 3: 'Wed', 4: 'Thu', 5: 'Fri', 6: 'Sat' };
+
+            document.getElementById('missingDaysList').innerHTML = data.missingDays.map(function(d) {
+                var dt = new Date(d);
+                var dayName = dayNames[dt.getDay()] || '';
+                return '<span class="badge bg-danger">' + dayName + ' ' + d + '</span>';
+            }).join('');
+
+            document.getElementById('presentDaysList').innerHTML = data.presentDays.map(function(d) {
+                var dt = new Date(d);
+                var dayName = dayNames[dt.getDay()] || '';
+                return '<span class="badge bg-success">' + dayName + ' ' + d + '</span>';
+            }).join('');
+
+            if (data.employeeMissing && data.employeeMissing.length > 0) {
+                document.getElementById('empMissingSection').style.display = 'block';
+                document.getElementById('empMissingCount').textContent = data.totalEmployeesWithMissing;
+
+                var tbody = document.getElementById('empMissingTableBody');
+                tbody.innerHTML = data.employeeMissing.map(function(emp) {
+                    return '<tr>' +
+                        '<td>' + emp.employeeName + '</td>' +
+                        '<td><span class="badge bg-success">' + emp.daysPresent + '/' + emp.daysExpected + '</span></td>' +
+                        '<td>' + emp.missingDays.join(', ') + '</td>' +
+                    '</tr>';
+                }).join('');
+            }
+
+            if (!missingDaysModal) {
+                missingDaysModal = new bootstrap.Modal(document.getElementById('missingDaysModal'));
+            }
+            missingDaysModal.show();
+        }
+
         function overrideAndImport() {
-            // Close modal
-            unmatchedModal.hide();
+            // Close whichever modal is open
+            if (unmatchedModal) try { unmatchedModal.hide(); } catch(e) {}
+            if (overlappingModal) try { overlappingModal.hide(); } catch(e) {}
+            if (missingDaysModal) try { missingDaysModal.hide(); } catch(e) {}
 
             // Re-read file and import with override
             const reader = new FileReader();

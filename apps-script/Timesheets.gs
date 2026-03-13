@@ -1146,6 +1146,168 @@ function rejectTimesheet(id, reason) {
   }
 }
 
+// ==================== DELETE PENDING TIMESHEET ====================
+
+/**
+ * Delete a pending timesheet that has not been approved yet.
+ * Also removes the associated raw clock data records for that employee/import.
+ * Only timesheets with status "Pending" or "Rejected" can be deleted.
+ *
+ * @param {string} id - Pending timesheet ID
+ * @returns {Object} Result with success flag
+ */
+function deletePendingTimesheet(id) {
+  try {
+    Logger.log('\n========== DELETE PENDING TIMESHEET ==========');
+    Logger.log('ID: ' + id);
+
+    var sheets = getSheets();
+    var pendingSheet = sheets.pending;
+
+    if (!pendingSheet) {
+      throw new Error('PendingTimesheets sheet not found');
+    }
+
+    var sheetData = pendingSheet.getDataRange().getValues();
+    var headers = sheetData[0];
+
+    var idCol = findColumnIndex(headers, 'ID');
+    var statusCol = findColumnIndex(headers, 'STATUS');
+    var empNameCol = findColumnIndex(headers, 'EMPLOYEE NAME');
+    var importIdCol = findColumnIndex(headers, 'RAW_DATA_IMPORT_ID');
+    var empIdCol = findColumnIndex(headers, 'EMPLOYEE_ID');
+    var isLockedCol = findColumnIndex(headers, 'IS_LOCKED');
+
+    // Find the record
+    var rowIndex = -1;
+    var timesheetData = null;
+    for (var i = 1; i < sheetData.length; i++) {
+      if (sheetData[i][idCol] === id) {
+        rowIndex = i + 1; // 1-based for sheet operations
+        timesheetData = sheetData[i];
+        break;
+      }
+    }
+
+    if (rowIndex === -1) {
+      throw new Error('Pending timesheet not found: ' + id);
+    }
+
+    var status = timesheetData[statusCol];
+    var isLocked = timesheetData[isLockedCol];
+
+    // Only allow deletion of Pending or Rejected timesheets
+    if (status === 'Approved') {
+      throw new Error('Cannot delete an approved timesheet. It has already been processed into a payslip.');
+    }
+
+    if (isLocked === true || isLocked === 'TRUE') {
+      throw new Error('Cannot delete a locked timesheet.');
+    }
+
+    var employeeName = timesheetData[empNameCol];
+    var rawImportId = timesheetData[importIdCol];
+    var employeeId = timesheetData[empIdCol];
+
+    // Delete associated RAW_CLOCK_DATA records for this employee+import
+    var rawDeleteCount = 0;
+    if (rawImportId && employeeId) {
+      var rawDataSheet = sheets.rawClockData;
+      if (rawDataSheet) {
+        var rawData = rawDataSheet.getDataRange().getValues();
+        var rawHeaders = rawData[0];
+        var rawImportIdCol = findColumnIndex(rawHeaders, 'IMPORT_ID');
+        var rawEmpIdCol = findColumnIndex(rawHeaders, 'EMPLOYEE_ID');
+
+        // Collect rows to delete (in reverse order to preserve indices)
+        var rowsToDelete = [];
+        for (var j = 1; j < rawData.length; j++) {
+          if (rawData[j][rawImportIdCol] === rawImportId &&
+              rawData[j][rawEmpIdCol] === employeeId) {
+            rowsToDelete.push(j + 1); // 1-based
+          }
+        }
+
+        // Delete in reverse order so row indices remain valid
+        for (var k = rowsToDelete.length - 1; k >= 0; k--) {
+          rawDataSheet.deleteRow(rowsToDelete[k]);
+          rawDeleteCount++;
+        }
+
+        if (rawDeleteCount > 0) {
+          Logger.log('Deleted ' + rawDeleteCount + ' raw clock records for employee ' + employeeName);
+        }
+      }
+    }
+
+    // Delete the pending timesheet row
+    pendingSheet.deleteRow(rowIndex);
+    SpreadsheetApp.flush();
+
+    Logger.log('Deleted pending timesheet for ' + employeeName);
+    Logger.log('========== DELETE PENDING TIMESHEET COMPLETE ==========\n');
+
+    return {
+      success: true,
+      data: {
+        deletedTimesheet: id,
+        employeeName: employeeName,
+        rawRecordsDeleted: rawDeleteCount
+      }
+    };
+
+  } catch (error) {
+    Logger.log('ERROR in deletePendingTimesheet: ' + error.message);
+    if (error.stack) Logger.log('Stack: ' + error.stack);
+    Logger.log('========== DELETE PENDING TIMESHEET FAILED ==========\n');
+    return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Bulk delete multiple pending timesheets.
+ * Only deletes timesheets with status "Pending" or "Rejected".
+ *
+ * @param {Array<string>} ids - Array of timesheet IDs to delete
+ * @returns {Object} Result with counts of deleted/failed
+ */
+function bulkDeletePendingTimesheets(ids) {
+  try {
+    Logger.log('\n========== BULK DELETE PENDING TIMESHEETS ==========');
+    Logger.log('IDs to delete: ' + ids.length);
+
+    var deleted = 0;
+    var failed = 0;
+    var errors = [];
+
+    for (var i = 0; i < ids.length; i++) {
+      var result = deletePendingTimesheet(ids[i]);
+      if (result.success) {
+        deleted++;
+      } else {
+        failed++;
+        errors.push(ids[i] + ': ' + result.error);
+      }
+    }
+
+    Logger.log('Deleted: ' + deleted + ', Failed: ' + failed);
+    Logger.log('========== BULK DELETE COMPLETE ==========\n');
+
+    return {
+      success: true,
+      data: {
+        deleted: deleted,
+        failed: failed,
+        errors: errors
+      }
+    };
+
+  } catch (error) {
+    Logger.log('ERROR in bulkDeletePendingTimesheets: ' + error.message);
+    return { success: false, error: error.message };
+  }
+}
+
 // ==================== LIST PENDING TIMESHEETS ====================
 
 /**
@@ -1479,7 +1641,7 @@ function importClockData(fileBlob, filename, override) {
     const weekEnding = determineWeekEnding(clockRecords);
     Logger.log('📅 Week ending: ' + formatDate(weekEnding));
 
-    // Check for duplicate import
+    // Check for duplicate import (exact same file)
     const dupCheck = checkDuplicateImport(weekEnding, fileHash);
     if (dupCheck.isDuplicate && !override) {
       Logger.log('⚠️ Duplicate import detected');
@@ -1490,6 +1652,41 @@ function importClockData(fileBlob, filename, override) {
           existingImportId: dupCheck.existingImportId,
           existingImportDate: dupCheck.existingImportDate,
           canReplace: true
+        }
+      };
+    }
+
+    // Check for overlapping records (same employee+date already imported from different file)
+    const overlapCheck = checkOverlappingRecords(clockRecords, weekEnding);
+    if (overlapCheck.hasOverlaps && !override) {
+      Logger.log('⚠️ Overlapping records detected: ' + overlapCheck.totalOverlappingDays + ' employee-day combos');
+      return {
+        success: false,
+        error: 'OVERLAPPING_RECORDS',
+        data: {
+          totalOverlappingDays: overlapCheck.totalOverlappingDays,
+          totalAffectedEmployees: overlapCheck.totalAffectedEmployees,
+          summary: overlapCheck.summary,
+          canOverride: true
+        }
+      };
+    }
+
+    // Check for missing workdays in the import data
+    const missingCheck = checkMissingWorkdays(clockRecords, weekEnding);
+    if (missingCheck.hasMissingDays && !override) {
+      Logger.log('⚠️ Missing workdays detected: ' + missingCheck.missingDays.join(', '));
+      return {
+        success: false,
+        error: 'MISSING_WORKDAYS',
+        data: {
+          missingDays: missingCheck.missingDays,
+          presentDays: missingCheck.presentDays,
+          expectedDays: missingCheck.expectedDays,
+          coveragePct: missingCheck.coveragePct,
+          employeeMissing: missingCheck.employeeMissing,
+          totalEmployeesWithMissing: missingCheck.totalEmployeesWithMissing,
+          canOverride: true
         }
       };
     }
@@ -1560,6 +1757,15 @@ function importClockData(fileBlob, filename, override) {
     Logger.log('✅ Import complete: ' + clockRecords.length + ' records imported');
     Logger.log('========== IMPORT CLOCK DATA COMPLETE ==========\n');
 
+    // Build warnings summary for UI display
+    var importWarnings = [];
+    if (overlapCheck.hasOverlaps) {
+      importWarnings.push('Overlapping records detected for ' + overlapCheck.totalAffectedEmployees + ' employee(s) across ' + overlapCheck.totalOverlappingDays + ' day(s) - override applied');
+    }
+    if (missingCheck.hasMissingDays) {
+      importWarnings.push('Missing workdays: ' + missingCheck.missingDays.join(', ') + ' (coverage: ' + missingCheck.coveragePct + '%) - override applied');
+    }
+
     return {
       success: true,
       data: {
@@ -1567,7 +1773,8 @@ function importClockData(fileBlob, filename, override) {
         totalRecords: clockRecords.length,
         matchedEmployees: validation.data.matched.length,
         unmatchedRefs: unmatchedRefs,
-        timesheetsCreated: processResult.data ? processResult.data.timesheetsCreated : 0
+        timesheetsCreated: processResult.data ? processResult.data.timesheetsCreated : 0,
+        importWarnings: importWarnings
       }
     };
 
@@ -1628,6 +1835,114 @@ function retryWithBackoff(fn, maxRetries, initialDelay) {
 }
 
 /**
+ * Parse a punch time string into a Date object.
+ * Handles multiple display formats from Google Sheets:
+ *   - "YYYY-MM-DD HH:MM:SS"
+ *   - "DD/MM/YYYY HH:MM:SS"
+ *   - "MM/DD/YYYY HH:MM:SS"
+ *   - "M/D/YYYY H:MM:SS" (no leading zeros)
+ *   - "YYYY-MM-DD HH:MM:SS AM/PM"
+ *   - "DD/MM/YYYY HH:MM:SS AM/PM"
+ *
+ * @param {string} str - The punch time string to parse
+ * @param {number} [rowNum] - Row number for logging
+ * @returns {Date|null} Parsed Date object or null if parsing fails
+ */
+function parsePunchTimeString(str, rowNum) {
+  if (!str || typeof str !== 'string') return null;
+  str = str.trim();
+  if (!str) return null;
+
+  try {
+    // Split into date and time parts
+    var parts = str.split(/\s+/);
+    if (parts.length < 2) {
+      Logger.log('Row ' + (rowNum || '?') + ': Punch time has no space separator: ' + str);
+      return null;
+    }
+
+    var datePart = parts[0];
+    var timePart = parts[1];
+    var ampm = parts.length >= 3 ? parts[2].toUpperCase() : '';
+
+    var year, month, day;
+
+    if (datePart.indexOf('-') >= 0) {
+      // YYYY-MM-DD format
+      var dParts = datePart.split('-');
+      if (parseInt(dParts[0]) > 31) {
+        year = parseInt(dParts[0]);
+        month = parseInt(dParts[1]) - 1;
+        day = parseInt(dParts[2]);
+      } else {
+        // DD-MM-YYYY
+        day = parseInt(dParts[0]);
+        month = parseInt(dParts[1]) - 1;
+        year = parseInt(dParts[2]);
+      }
+    } else if (datePart.indexOf('/') >= 0) {
+      var dParts = datePart.split('/');
+      var first = parseInt(dParts[0]);
+      var second = parseInt(dParts[1]);
+      var third = parseInt(dParts[2]);
+
+      if (first > 31) {
+        // YYYY/MM/DD
+        year = first;
+        month = second - 1;
+        day = third;
+      } else if (third > 31 || third > 99) {
+        // Could be DD/MM/YYYY or MM/DD/YYYY
+        // Use DD/MM/YYYY since the system is in South Africa
+        day = first;
+        month = second - 1;
+        year = third;
+      } else {
+        // Ambiguous short year - assume DD/MM/YY
+        day = first;
+        month = second - 1;
+        year = third < 100 ? 2000 + third : third;
+      }
+    } else {
+      Logger.log('Row ' + (rowNum || '?') + ': Unrecognized date format: ' + datePart);
+      return null;
+    }
+
+    // Parse time
+    var tParts = timePart.split(':');
+    var hours = parseInt(tParts[0]);
+    var minutes = parseInt(tParts[1] || 0);
+    var seconds = parseInt(tParts[2] || 0);
+
+    // Handle AM/PM
+    if (ampm === 'PM' && hours < 12) {
+      hours += 12;
+    } else if (ampm === 'AM' && hours === 12) {
+      hours = 0;
+    }
+
+    // Validate components
+    if (isNaN(year) || isNaN(month) || isNaN(day) || isNaN(hours) || isNaN(minutes)) {
+      Logger.log('Row ' + (rowNum || '?') + ': Invalid date/time components from: ' + str);
+      return null;
+    }
+
+    var result = new Date(year, month, day, hours, minutes, seconds);
+
+    if (isNaN(result.getTime())) {
+      Logger.log('Row ' + (rowNum || '?') + ': Resulting Date is invalid from: ' + str);
+      return null;
+    }
+
+    return result;
+
+  } catch (e) {
+    Logger.log('Row ' + (rowNum || '?') + ': Error parsing punch time string "' + str + '": ' + e.message);
+    return null;
+  }
+}
+
+/**
  * Parse clock data from Excel file - VERSION 2 (Cache-busting rename)
  *
  * @param {Blob} fileBlob - Excel file blob
@@ -1635,7 +1950,7 @@ function retryWithBackoff(fn, maxRetries, initialDelay) {
  */
 function parseClockDataExcel_v2(fileBlob) {
   try {
-    Logger.log('🔴 CODE VERSION: 2025-11-19-v6 WITH 10-HOUR CORRECTION (CACHE BUSTED) 🔴');
+    Logger.log('🔴 CODE VERSION: 2026-03-13-v7 DISPLAY VALUE PARSING (NO TIMEZONE CORRECTION) 🔴');
     Logger.log('📖 Parsing clock data Excel file...');
     Logger.log('📄 File name: ' + fileBlob.getName());
     Logger.log('📦 File type: ' + fileBlob.getContentType());
@@ -1774,134 +2089,52 @@ function parseClockDataExcel_v2(fileBlob) {
       // Skip empty rows (check Person ID column)
       if (!row[colMap.personId] || String(row[colMap.personId]).trim() === '') continue;
 
-      // Parse Punch Time - CRITICAL: Use local components to preserve Excel time
-      // Google Sheets stores Excel datetimes as Date objects
-      // We extract local (not UTC) components to preserve the exact time shown in Excel
+      // Parse Punch Time - CRITICAL: Always use display values (strings) from the
+      // converted spreadsheet. Date objects from getValues() have unreliable timezone
+      // offsets that vary between environments and cause incorrect times/dates.
+      // Display values show the exact time as rendered in the sheet, which matches
+      // the original Excel source data.
       const punchTimeValue = row[colMap.punchTime];
+      const punchTimeDisplay = displayData[i][colMap.punchTime];
 
-      if (!punchTimeValue) {
-        Logger.log('⚠️ Row ' + (i + 1) + ': Empty punch time, skipping');
+      if ((!punchTimeValue && !punchTimeDisplay) ||
+          (typeof punchTimeDisplay === 'string' && !punchTimeDisplay.trim())) {
+        Logger.log('Row ' + (i + 1) + ': Empty punch time, skipping');
         continue;
       }
 
       let punchDateTime;
 
       try {
-        if (punchTimeValue instanceof Date && !isNaN(punchTimeValue.getTime())) {
-          // DEBUG: Detailed logging for first 5 records
-          if (i < dataStartRow + 5) {
-            Logger.log('\n========== ROW ' + (i + 1) + ' PUNCH TIME DEBUG ==========');
-            Logger.log('📥 RAW VALUE FROM GOOGLE SHEETS:');
-            Logger.log('   Type: ' + typeof punchTimeValue);
-            Logger.log('   Is Date: ' + (punchTimeValue instanceof Date));
-            Logger.log('   Display value: ' + displayData[i][colMap.punchTime]);
-            Logger.log('   .toString(): ' + punchTimeValue.toString());
-            Logger.log('   .toISOString(): ' + punchTimeValue.toISOString());
-            Logger.log('   .toUTCString(): ' + punchTimeValue.toUTCString());
-            Logger.log('   .toLocaleString(): ' + punchTimeValue.toLocaleString());
-            Logger.log('   .getTime(): ' + punchTimeValue.getTime());
+        // Use the display string as the authoritative source for punch time.
+        // This avoids all timezone correction issues with Date objects.
+        var punchTimeStr = punchTimeDisplay ? String(punchTimeDisplay).trim() : '';
 
-            Logger.log('\n🔍 LOCAL COMPONENTS (what we use):');
-            Logger.log('   getFullYear(): ' + punchTimeValue.getFullYear());
-            Logger.log('   getMonth(): ' + punchTimeValue.getMonth() + ' (0-indexed, so +1 = ' + (punchTimeValue.getMonth() + 1) + ')');
-            Logger.log('   getDate(): ' + punchTimeValue.getDate());
-            Logger.log('   getHours(): ' + punchTimeValue.getHours());
-            Logger.log('   getMinutes(): ' + punchTimeValue.getMinutes());
-            Logger.log('   getSeconds(): ' + punchTimeValue.getSeconds());
-            Logger.log('   => Extracted time: ' + punchTimeValue.getHours() + ':' +
-                      punchTimeValue.getMinutes() + ':' + punchTimeValue.getSeconds());
-
-            Logger.log('\n🌍 UTC COMPONENTS (for comparison):');
-            Logger.log('   getUTCFullYear(): ' + punchTimeValue.getUTCFullYear());
-            Logger.log('   getUTCMonth(): ' + punchTimeValue.getUTCMonth() + ' (0-indexed, so +1 = ' + (punchTimeValue.getUTCMonth() + 1) + ')');
-            Logger.log('   getUTCDate(): ' + punchTimeValue.getUTCDate());
-            Logger.log('   getUTCHours(): ' + punchTimeValue.getUTCHours());
-            Logger.log('   getUTCMinutes(): ' + punchTimeValue.getUTCMinutes());
-            Logger.log('   getUTCSeconds(): ' + punchTimeValue.getUTCSeconds());
-            Logger.log('   => UTC time: ' + punchTimeValue.getUTCHours() + ':' +
-                      punchTimeValue.getUTCMinutes() + ':' + punchTimeValue.getUTCSeconds());
+        // DEBUG: Log for first 5 records
+        if (i < dataStartRow + 5) {
+          Logger.log('\n========== ROW ' + (i + 1) + ' PUNCH TIME DEBUG ==========');
+          Logger.log('   Display value (authoritative): ' + punchTimeStr);
+          if (punchTimeValue instanceof Date) {
+            Logger.log('   Date object (NOT used): ' + punchTimeValue.toString());
           }
+          Logger.log('========================================\n');
+        }
 
-          // CRITICAL FIX: Google Sheets Excel conversion applies incorrect timezone
-          // The diagnostic showed: getHours() = 23 but should be 13 (10-hour offset)
-          // We need to subtract 10 hours to get the correct South Africa time
+        if (punchTimeStr) {
+          // Parse the display string directly - no timezone correction needed
+          punchDateTime = parsePunchTimeString(punchTimeStr, i + 1);
+        }
 
-          const TIMEZONE_CORRECTION_HOURS = 10; // Adjust if needed based on your timezone
+        // Fallback: if display string parsing failed but we have a Date object,
+        // use display value from the Date object's toLocaleString as last resort
+        if (!punchDateTime && punchTimeValue instanceof Date && !isNaN(punchTimeValue.getTime())) {
+          Logger.log('Row ' + (i + 1) + ': Display string parse failed, falling back to Date object toLocaleString');
+          var fallbackStr = Utilities.formatDate(punchTimeValue, Session.getScriptTimeZone(), 'yyyy-MM-dd HH:mm:ss');
+          punchDateTime = parsePunchTimeString(fallbackStr, i + 1);
+        }
 
-          // Create Date with current (wrong) time
-          let tempDateTime = new Date(
-            punchTimeValue.getFullYear(),
-            punchTimeValue.getMonth(),
-            punchTimeValue.getDate(),
-            punchTimeValue.getHours(),
-            punchTimeValue.getMinutes(),
-            punchTimeValue.getSeconds()
-          );
-
-          // Subtract 10 hours to get correct time
-          punchDateTime = new Date(tempDateTime.getTime() - (TIMEZONE_CORRECTION_HOURS * 60 * 60 * 1000));
-
-          // DEBUG: Log correction
-          if (i < dataStartRow + 5) {
-            Logger.log('\n🔧 TIMEZONE CORRECTION APPLIED:');
-            Logger.log('   Before correction: ' + tempDateTime.getHours() + ':' + tempDateTime.getMinutes() + ':' + tempDateTime.getSeconds());
-            Logger.log('   After correction:  ' + punchDateTime.getHours() + ':' + punchDateTime.getMinutes() + ':' + punchDateTime.getSeconds());
-            Logger.log('   Corrected -' + TIMEZONE_CORRECTION_HOURS + ' hours');
-          }
-
-          // DEBUG: Log created date
-          if (i < dataStartRow + 5) {
-            Logger.log('\n✅ CREATED DATE OBJECT:');
-            Logger.log('   .toString(): ' + punchDateTime.toString());
-            Logger.log('   .toISOString(): ' + punchDateTime.toISOString());
-            Logger.log('   .toLocaleString(): ' + punchDateTime.toLocaleString());
-            Logger.log('   Time components: ' + punchDateTime.getHours() + ':' +
-                      punchDateTime.getMinutes() + ':' + punchDateTime.getSeconds());
-            Logger.log('========================================\n');
-          }
-        } else if (typeof punchTimeValue === 'string' && punchTimeValue.trim()) {
-          // Fallback for string values: parse manually
-          const punchTimeStr = punchTimeValue.trim();
-          const parts = punchTimeStr.split(' ');
-
-          if (parts.length >= 2) {
-            const datePart = parts[0];
-            const timePart = parts[1];
-
-            let year, month, day;
-            if (datePart.indexOf('-') >= 0) {
-              const dateParts = datePart.split('-');
-              year = parseInt(dateParts[0]);
-              month = parseInt(dateParts[1]) - 1;
-              day = parseInt(dateParts[2]);
-            } else if (datePart.indexOf('/') >= 0) {
-              const dateParts = datePart.split('/');
-              if (parseInt(dateParts[0]) > 31) {
-                year = parseInt(dateParts[0]);
-                month = parseInt(dateParts[1]) - 1;
-                day = parseInt(dateParts[2]);
-              } else {
-                day = parseInt(dateParts[0]);
-                month = parseInt(dateParts[1]) - 1;
-                year = parseInt(dateParts[2]);
-              }
-            } else {
-              Logger.log('⚠️ Row ' + (i + 1) + ': Unrecognized date format: ' + datePart);
-              continue;
-            }
-
-            const timeParts = timePart.split(':');
-            const hours = parseInt(timeParts[0]);
-            const minutes = parseInt(timeParts[1]);
-            const seconds = parseInt(timeParts[2] || 0);
-
-            punchDateTime = new Date(year, month, day, hours, minutes, seconds);
-          } else {
-            Logger.log('⚠️ Row ' + (i + 1) + ': Invalid punch time format: ' + punchTimeStr);
-            continue;
-          }
-        } else {
-          Logger.log('⚠️ Row ' + (i + 1) + ': Invalid punch time value, skipping');
+        if (!punchDateTime) {
+          Logger.log('Row ' + (i + 1) + ': Could not parse punch time from display or Date object, skipping');
           continue;
         }
 
@@ -2483,6 +2716,236 @@ function replaceImport(oldImportId, newImportId) {
   } catch (error) {
     Logger.log('❌ ERROR in replaceImport: ' + error.message);
     return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Check for overlapping (duplicate) clock records at the individual punch level.
+ * Detects when imported data contains punches for employee+date combinations
+ * that already exist in RAW_CLOCK_DATA from a previous Active import.
+ *
+ * @param {Array} clockRecords - Parsed clock records from the new file
+ * @param {Date} weekEnding - Week ending date for the import
+ * @returns {Object} { hasOverlaps, overlaps: [{clockRef, employeeName, punchDate, existingImportId}], summary }
+ */
+function checkOverlappingRecords(clockRecords, weekEnding) {
+  try {
+    Logger.log('\n========== CHECK OVERLAPPING RECORDS ==========');
+
+    var sheets = getSheets();
+    var rawDataSheet = sheets.rawClockData;
+
+    if (!rawDataSheet) {
+      Logger.log('RAW_CLOCK_DATA sheet not found, skipping overlap check');
+      return { hasOverlaps: false, overlaps: [], summary: {} };
+    }
+
+    var data = rawDataSheet.getDataRange().getValues();
+    if (data.length <= 1) {
+      Logger.log('No existing raw data, skipping overlap check');
+      return { hasOverlaps: false, overlaps: [], summary: {} };
+    }
+
+    var headers = data[0];
+    var clockRefCol = findColumnIndex(headers, 'EMPLOYEE_CLOCK_REF');
+    var punchDateCol = findColumnIndex(headers, 'PUNCH_DATE');
+    var importIdCol = findColumnIndex(headers, 'IMPORT_ID');
+    var statusCol = findColumnIndex(headers, 'STATUS');
+
+    // Build a set of existing employee+date combos from Active records
+    // Also look up which import IDs are Active
+    var importSheet = sheets.clockImports;
+    var activeImportIds = {};
+    if (importSheet) {
+      var importData = importSheet.getDataRange().getValues();
+      var importHeaders = importData[0];
+      var impIdCol = findColumnIndex(importHeaders, 'IMPORT_ID');
+      var impStatusCol = findColumnIndex(importHeaders, 'STATUS');
+      for (var i = 1; i < importData.length; i++) {
+        if (importData[i][impStatusCol] === 'Active') {
+          activeImportIds[importData[i][impIdCol]] = true;
+        }
+      }
+    }
+
+    // Build lookup: "clockRef|YYYY-MM-DD" => importId for existing active records
+    var existingKeys = {};
+    for (var i = 1; i < data.length; i++) {
+      var rowImportId = data[i][importIdCol];
+      if (!activeImportIds[rowImportId]) continue;
+
+      var ref = String(data[i][clockRefCol] || '').trim();
+      var pDate = data[i][punchDateCol];
+      if (!ref || !pDate) continue;
+
+      var dateKey = formatDate(pDate);
+      var key = ref + '|' + dateKey;
+      if (!existingKeys[key]) {
+        existingKeys[key] = rowImportId;
+      }
+    }
+
+    Logger.log('Existing active record keys: ' + Object.keys(existingKeys).length);
+
+    // Check new records against existing
+    var overlaps = [];
+    var seenOverlaps = {};
+    for (var j = 0; j < clockRecords.length; j++) {
+      var record = clockRecords[j];
+      var newRef = String(record.ClockInRef).trim();
+      var newDateKey = formatDate(record.PunchDate);
+      var lookupKey = newRef + '|' + newDateKey;
+
+      if (existingKeys[lookupKey] && !seenOverlaps[lookupKey]) {
+        seenOverlaps[lookupKey] = true;
+        overlaps.push({
+          clockRef: newRef,
+          employeeName: record.EmployeeName,
+          punchDate: newDateKey,
+          existingImportId: existingKeys[lookupKey]
+        });
+      }
+    }
+
+    // Build summary: count of overlapping days per employee
+    var summary = {};
+    for (var k = 0; k < overlaps.length; k++) {
+      var emp = overlaps[k].employeeName || overlaps[k].clockRef;
+      if (!summary[emp]) {
+        summary[emp] = { employeeName: emp, clockRef: overlaps[k].clockRef, dates: [] };
+      }
+      summary[emp].dates.push(overlaps[k].punchDate);
+    }
+
+    var summaryList = [];
+    for (var empKey in summary) {
+      summaryList.push(summary[empKey]);
+    }
+
+    Logger.log('Overlapping records found: ' + overlaps.length + ' (across ' + summaryList.length + ' employees)');
+    Logger.log('========== CHECK OVERLAPPING RECORDS COMPLETE ==========\n');
+
+    return {
+      hasOverlaps: overlaps.length > 0,
+      overlaps: overlaps,
+      summary: summaryList,
+      totalOverlappingDays: overlaps.length,
+      totalAffectedEmployees: summaryList.length
+    };
+
+  } catch (error) {
+    Logger.log('Error checking overlapping records: ' + error.message);
+    return { hasOverlaps: false, overlaps: [], summary: [] };
+  }
+}
+
+/**
+ * Check for missing workdays in the imported clock data.
+ * Analyses the date range in the file and identifies which expected
+ * workdays (Mon-Fri) have no punch records at all.
+ *
+ * @param {Array} clockRecords - Parsed clock records from the file
+ * @param {Date} weekEnding - Determined week ending (Friday)
+ * @returns {Object} { hasMissingDays, missingDays: [Date], presentDays: [Date], expectedDays: [Date], coveragePct }
+ */
+function checkMissingWorkdays(clockRecords, weekEnding) {
+  try {
+    Logger.log('\n========== CHECK MISSING WORKDAYS ==========');
+
+    if (!clockRecords || clockRecords.length === 0) {
+      return { hasMissingDays: false, missingDays: [], presentDays: [], expectedDays: [], coveragePct: 0 };
+    }
+
+    // Week ending is Friday. Work week is Monday-Friday.
+    var friday = parseDate(weekEnding);
+    var expectedDays = [];
+
+    // Monday = Friday - 4, Tuesday = Friday - 3, ... Friday = Friday - 0
+    for (var d = 4; d >= 0; d--) {
+      var day = new Date(friday.getFullYear(), friday.getMonth(), friday.getDate() - d);
+      expectedDays.push(day);
+    }
+
+    // Collect unique dates present in the imported records (across all employees)
+    var presentDateKeys = {};
+    for (var i = 0; i < clockRecords.length; i++) {
+      var punchDate = clockRecords[i].PunchDate;
+      if (punchDate) {
+        var key = formatDate(punchDate);
+        presentDateKeys[key] = true;
+      }
+    }
+
+    var presentDays = [];
+    var missingDays = [];
+
+    for (var j = 0; j < expectedDays.length; j++) {
+      var dayKey = formatDate(expectedDays[j]);
+      if (presentDateKeys[dayKey]) {
+        presentDays.push(expectedDays[j]);
+      } else {
+        missingDays.push(expectedDays[j]);
+      }
+    }
+
+    var coveragePct = expectedDays.length > 0
+      ? Math.round((presentDays.length / expectedDays.length) * 100)
+      : 0;
+
+    // Also check per-employee coverage
+    var employeeDays = {};
+    for (var k = 0; k < clockRecords.length; k++) {
+      var ref = String(clockRecords[k].ClockInRef).trim();
+      var name = clockRecords[k].EmployeeName;
+      var dateStr = formatDate(clockRecords[k].PunchDate);
+
+      if (!employeeDays[ref]) {
+        employeeDays[ref] = { employeeName: name, clockRef: ref, dates: {} };
+      }
+      employeeDays[ref].dates[dateStr] = true;
+    }
+
+    var employeeMissing = [];
+    for (var empRef in employeeDays) {
+      var empData = employeeDays[empRef];
+      var empMissing = [];
+      for (var m = 0; m < expectedDays.length; m++) {
+        var expKey = formatDate(expectedDays[m]);
+        if (!empData.dates[expKey]) {
+          empMissing.push(expKey);
+        }
+      }
+      if (empMissing.length > 0) {
+        employeeMissing.push({
+          employeeName: empData.employeeName,
+          clockRef: empData.clockRef,
+          missingDays: empMissing,
+          daysPresent: Object.keys(empData.dates).length,
+          daysExpected: expectedDays.length
+        });
+      }
+    }
+
+    Logger.log('Expected workdays: ' + expectedDays.map(formatDate).join(', '));
+    Logger.log('Present days (any employee): ' + presentDays.map(formatDate).join(', '));
+    Logger.log('Missing days (no records at all): ' + missingDays.map(formatDate).join(', '));
+    Logger.log('Coverage: ' + coveragePct + '%');
+    Logger.log('Employees with missing days: ' + employeeMissing.length);
+    Logger.log('========== CHECK MISSING WORKDAYS COMPLETE ==========\n');
+
+    return {
+      hasMissingDays: missingDays.length > 0,
+      missingDays: missingDays.map(formatDate),
+      presentDays: presentDays.map(formatDate),
+      expectedDays: expectedDays.map(formatDate),
+      coveragePct: coveragePct,
+      employeeMissing: employeeMissing,
+      totalEmployeesWithMissing: employeeMissing.length
+    };
+
+  } catch (error) {
+    Logger.log('Error checking missing workdays: ' + error.message);
+    return { hasMissingDays: false, missingDays: [], presentDays: [], expectedDays: [], coveragePct: 0, employeeMissing: [] };
   }
 }
 
