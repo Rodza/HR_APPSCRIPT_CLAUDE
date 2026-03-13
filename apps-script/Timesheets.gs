@@ -1479,7 +1479,7 @@ function importClockData(fileBlob, filename, override) {
     const weekEnding = determineWeekEnding(clockRecords);
     Logger.log('📅 Week ending: ' + formatDate(weekEnding));
 
-    // Check for duplicate import
+    // Check for duplicate import (exact same file)
     const dupCheck = checkDuplicateImport(weekEnding, fileHash);
     if (dupCheck.isDuplicate && !override) {
       Logger.log('⚠️ Duplicate import detected');
@@ -1490,6 +1490,41 @@ function importClockData(fileBlob, filename, override) {
           existingImportId: dupCheck.existingImportId,
           existingImportDate: dupCheck.existingImportDate,
           canReplace: true
+        }
+      };
+    }
+
+    // Check for overlapping records (same employee+date already imported from different file)
+    const overlapCheck = checkOverlappingRecords(clockRecords, weekEnding);
+    if (overlapCheck.hasOverlaps && !override) {
+      Logger.log('⚠️ Overlapping records detected: ' + overlapCheck.totalOverlappingDays + ' employee-day combos');
+      return {
+        success: false,
+        error: 'OVERLAPPING_RECORDS',
+        data: {
+          totalOverlappingDays: overlapCheck.totalOverlappingDays,
+          totalAffectedEmployees: overlapCheck.totalAffectedEmployees,
+          summary: overlapCheck.summary,
+          canOverride: true
+        }
+      };
+    }
+
+    // Check for missing workdays in the import data
+    const missingCheck = checkMissingWorkdays(clockRecords, weekEnding);
+    if (missingCheck.hasMissingDays && !override) {
+      Logger.log('⚠️ Missing workdays detected: ' + missingCheck.missingDays.join(', '));
+      return {
+        success: false,
+        error: 'MISSING_WORKDAYS',
+        data: {
+          missingDays: missingCheck.missingDays,
+          presentDays: missingCheck.presentDays,
+          expectedDays: missingCheck.expectedDays,
+          coveragePct: missingCheck.coveragePct,
+          employeeMissing: missingCheck.employeeMissing,
+          totalEmployeesWithMissing: missingCheck.totalEmployeesWithMissing,
+          canOverride: true
         }
       };
     }
@@ -1560,6 +1595,15 @@ function importClockData(fileBlob, filename, override) {
     Logger.log('✅ Import complete: ' + clockRecords.length + ' records imported');
     Logger.log('========== IMPORT CLOCK DATA COMPLETE ==========\n');
 
+    // Build warnings summary for UI display
+    var importWarnings = [];
+    if (overlapCheck.hasOverlaps) {
+      importWarnings.push('Overlapping records detected for ' + overlapCheck.totalAffectedEmployees + ' employee(s) across ' + overlapCheck.totalOverlappingDays + ' day(s) - override applied');
+    }
+    if (missingCheck.hasMissingDays) {
+      importWarnings.push('Missing workdays: ' + missingCheck.missingDays.join(', ') + ' (coverage: ' + missingCheck.coveragePct + '%) - override applied');
+    }
+
     return {
       success: true,
       data: {
@@ -1567,7 +1611,8 @@ function importClockData(fileBlob, filename, override) {
         totalRecords: clockRecords.length,
         matchedEmployees: validation.data.matched.length,
         unmatchedRefs: unmatchedRefs,
-        timesheetsCreated: processResult.data ? processResult.data.timesheetsCreated : 0
+        timesheetsCreated: processResult.data ? processResult.data.timesheetsCreated : 0,
+        importWarnings: importWarnings
       }
     };
 
@@ -2483,6 +2528,236 @@ function replaceImport(oldImportId, newImportId) {
   } catch (error) {
     Logger.log('❌ ERROR in replaceImport: ' + error.message);
     return { success: false, error: error.message };
+  }
+}
+
+/**
+ * Check for overlapping (duplicate) clock records at the individual punch level.
+ * Detects when imported data contains punches for employee+date combinations
+ * that already exist in RAW_CLOCK_DATA from a previous Active import.
+ *
+ * @param {Array} clockRecords - Parsed clock records from the new file
+ * @param {Date} weekEnding - Week ending date for the import
+ * @returns {Object} { hasOverlaps, overlaps: [{clockRef, employeeName, punchDate, existingImportId}], summary }
+ */
+function checkOverlappingRecords(clockRecords, weekEnding) {
+  try {
+    Logger.log('\n========== CHECK OVERLAPPING RECORDS ==========');
+
+    var sheets = getSheets();
+    var rawDataSheet = sheets.rawClockData;
+
+    if (!rawDataSheet) {
+      Logger.log('RAW_CLOCK_DATA sheet not found, skipping overlap check');
+      return { hasOverlaps: false, overlaps: [], summary: {} };
+    }
+
+    var data = rawDataSheet.getDataRange().getValues();
+    if (data.length <= 1) {
+      Logger.log('No existing raw data, skipping overlap check');
+      return { hasOverlaps: false, overlaps: [], summary: {} };
+    }
+
+    var headers = data[0];
+    var clockRefCol = findColumnIndex(headers, 'EMPLOYEE_CLOCK_REF');
+    var punchDateCol = findColumnIndex(headers, 'PUNCH_DATE');
+    var importIdCol = findColumnIndex(headers, 'IMPORT_ID');
+    var statusCol = findColumnIndex(headers, 'STATUS');
+
+    // Build a set of existing employee+date combos from Active records
+    // Also look up which import IDs are Active
+    var importSheet = sheets.clockImports;
+    var activeImportIds = {};
+    if (importSheet) {
+      var importData = importSheet.getDataRange().getValues();
+      var importHeaders = importData[0];
+      var impIdCol = findColumnIndex(importHeaders, 'IMPORT_ID');
+      var impStatusCol = findColumnIndex(importHeaders, 'STATUS');
+      for (var i = 1; i < importData.length; i++) {
+        if (importData[i][impStatusCol] === 'Active') {
+          activeImportIds[importData[i][impIdCol]] = true;
+        }
+      }
+    }
+
+    // Build lookup: "clockRef|YYYY-MM-DD" => importId for existing active records
+    var existingKeys = {};
+    for (var i = 1; i < data.length; i++) {
+      var rowImportId = data[i][importIdCol];
+      if (!activeImportIds[rowImportId]) continue;
+
+      var ref = String(data[i][clockRefCol] || '').trim();
+      var pDate = data[i][punchDateCol];
+      if (!ref || !pDate) continue;
+
+      var dateKey = formatDate(pDate);
+      var key = ref + '|' + dateKey;
+      if (!existingKeys[key]) {
+        existingKeys[key] = rowImportId;
+      }
+    }
+
+    Logger.log('Existing active record keys: ' + Object.keys(existingKeys).length);
+
+    // Check new records against existing
+    var overlaps = [];
+    var seenOverlaps = {};
+    for (var j = 0; j < clockRecords.length; j++) {
+      var record = clockRecords[j];
+      var newRef = String(record.ClockInRef).trim();
+      var newDateKey = formatDate(record.PunchDate);
+      var lookupKey = newRef + '|' + newDateKey;
+
+      if (existingKeys[lookupKey] && !seenOverlaps[lookupKey]) {
+        seenOverlaps[lookupKey] = true;
+        overlaps.push({
+          clockRef: newRef,
+          employeeName: record.EmployeeName,
+          punchDate: newDateKey,
+          existingImportId: existingKeys[lookupKey]
+        });
+      }
+    }
+
+    // Build summary: count of overlapping days per employee
+    var summary = {};
+    for (var k = 0; k < overlaps.length; k++) {
+      var emp = overlaps[k].employeeName || overlaps[k].clockRef;
+      if (!summary[emp]) {
+        summary[emp] = { employeeName: emp, clockRef: overlaps[k].clockRef, dates: [] };
+      }
+      summary[emp].dates.push(overlaps[k].punchDate);
+    }
+
+    var summaryList = [];
+    for (var empKey in summary) {
+      summaryList.push(summary[empKey]);
+    }
+
+    Logger.log('Overlapping records found: ' + overlaps.length + ' (across ' + summaryList.length + ' employees)');
+    Logger.log('========== CHECK OVERLAPPING RECORDS COMPLETE ==========\n');
+
+    return {
+      hasOverlaps: overlaps.length > 0,
+      overlaps: overlaps,
+      summary: summaryList,
+      totalOverlappingDays: overlaps.length,
+      totalAffectedEmployees: summaryList.length
+    };
+
+  } catch (error) {
+    Logger.log('Error checking overlapping records: ' + error.message);
+    return { hasOverlaps: false, overlaps: [], summary: [] };
+  }
+}
+
+/**
+ * Check for missing workdays in the imported clock data.
+ * Analyses the date range in the file and identifies which expected
+ * workdays (Mon-Fri) have no punch records at all.
+ *
+ * @param {Array} clockRecords - Parsed clock records from the file
+ * @param {Date} weekEnding - Determined week ending (Friday)
+ * @returns {Object} { hasMissingDays, missingDays: [Date], presentDays: [Date], expectedDays: [Date], coveragePct }
+ */
+function checkMissingWorkdays(clockRecords, weekEnding) {
+  try {
+    Logger.log('\n========== CHECK MISSING WORKDAYS ==========');
+
+    if (!clockRecords || clockRecords.length === 0) {
+      return { hasMissingDays: false, missingDays: [], presentDays: [], expectedDays: [], coveragePct: 0 };
+    }
+
+    // Week ending is Friday. Work week is Monday-Friday.
+    var friday = parseDate(weekEnding);
+    var expectedDays = [];
+
+    // Monday = Friday - 4, Tuesday = Friday - 3, ... Friday = Friday - 0
+    for (var d = 4; d >= 0; d--) {
+      var day = new Date(friday.getFullYear(), friday.getMonth(), friday.getDate() - d);
+      expectedDays.push(day);
+    }
+
+    // Collect unique dates present in the imported records (across all employees)
+    var presentDateKeys = {};
+    for (var i = 0; i < clockRecords.length; i++) {
+      var punchDate = clockRecords[i].PunchDate;
+      if (punchDate) {
+        var key = formatDate(punchDate);
+        presentDateKeys[key] = true;
+      }
+    }
+
+    var presentDays = [];
+    var missingDays = [];
+
+    for (var j = 0; j < expectedDays.length; j++) {
+      var dayKey = formatDate(expectedDays[j]);
+      if (presentDateKeys[dayKey]) {
+        presentDays.push(expectedDays[j]);
+      } else {
+        missingDays.push(expectedDays[j]);
+      }
+    }
+
+    var coveragePct = expectedDays.length > 0
+      ? Math.round((presentDays.length / expectedDays.length) * 100)
+      : 0;
+
+    // Also check per-employee coverage
+    var employeeDays = {};
+    for (var k = 0; k < clockRecords.length; k++) {
+      var ref = String(clockRecords[k].ClockInRef).trim();
+      var name = clockRecords[k].EmployeeName;
+      var dateStr = formatDate(clockRecords[k].PunchDate);
+
+      if (!employeeDays[ref]) {
+        employeeDays[ref] = { employeeName: name, clockRef: ref, dates: {} };
+      }
+      employeeDays[ref].dates[dateStr] = true;
+    }
+
+    var employeeMissing = [];
+    for (var empRef in employeeDays) {
+      var empData = employeeDays[empRef];
+      var empMissing = [];
+      for (var m = 0; m < expectedDays.length; m++) {
+        var expKey = formatDate(expectedDays[m]);
+        if (!empData.dates[expKey]) {
+          empMissing.push(expKey);
+        }
+      }
+      if (empMissing.length > 0) {
+        employeeMissing.push({
+          employeeName: empData.employeeName,
+          clockRef: empData.clockRef,
+          missingDays: empMissing,
+          daysPresent: Object.keys(empData.dates).length,
+          daysExpected: expectedDays.length
+        });
+      }
+    }
+
+    Logger.log('Expected workdays: ' + expectedDays.map(formatDate).join(', '));
+    Logger.log('Present days (any employee): ' + presentDays.map(formatDate).join(', '));
+    Logger.log('Missing days (no records at all): ' + missingDays.map(formatDate).join(', '));
+    Logger.log('Coverage: ' + coveragePct + '%');
+    Logger.log('Employees with missing days: ' + employeeMissing.length);
+    Logger.log('========== CHECK MISSING WORKDAYS COMPLETE ==========\n');
+
+    return {
+      hasMissingDays: missingDays.length > 0,
+      missingDays: missingDays.map(formatDate),
+      presentDays: presentDays.map(formatDate),
+      expectedDays: expectedDays.map(formatDate),
+      coveragePct: coveragePct,
+      employeeMissing: employeeMissing,
+      totalEmployeesWithMissing: employeeMissing.length
+    };
+
+  } catch (error) {
+    Logger.log('Error checking missing workdays: ' + error.message);
+    return { hasMissingDays: false, missingDays: [], presentDays: [], expectedDays: [], coveragePct: 0, employeeMissing: [] };
   }
 }
 
